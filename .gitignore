@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Dataset files
+*.tif
+*.tiff
+*.npz
+data/npz/
+data/results/
+data/evals/
+data/plots/
+
+# Model checkpoints
+*.pth
+*.pkl
+*.pt
+data/models/
+
+# Large zip files
+*.zip
+
+# macOS
+.DS_Store
+
+# VSCode
+.vscode/
+
+# Logs
+*.log
+
+
+notebooks/
