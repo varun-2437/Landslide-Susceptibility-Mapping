@@ -59,7 +59,7 @@ Large dataset files and trained model checkpoints are not included in this repos
 | Best Val IoU (Landslide) | 0.59 |
 | Best Val Accuracy | 96.8% |
 | Landslide F1 | 0.72 |
-| Training Time | 14m 45s (T4 GPU) |
+| Training Time | 14m 45s  |
 
 ### Moxitaidi (UAV-1m) Dataset
 | Metric | Value |
@@ -67,7 +67,7 @@ Large dataset files and trained model checkpoints are not included in this repos
 | Best Val IoU (Landslide) | 0.47 |
 | Best Val Accuracy | 90.47% |
 | Landslide F1 | 0.64 |
-| Training Time | 39m 19s (T4 GPU) |
+| Training Time | 39m 19s |
 
 ---
 
