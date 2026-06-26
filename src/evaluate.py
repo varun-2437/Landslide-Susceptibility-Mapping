@@ -1,47 +1,75 @@
+"""
+Evaluation module for landslide segmentation models.
+
+Loads saved .npz results and computes comprehensive metrics including:
+- Pixel Accuracy (PA) and mean PA
+- Per-class IoU and mIoU
+- Precision, Recall, F1-score
+- Cohen's Kappa coefficient (novel)
+- Matthews Correlation Coefficient (novel)
+
+Novel additions over the reference (waterybye) implementation:
+- Cohen's Kappa: bias-corrected agreement metric
+- MCC: balanced metric even with extreme class imbalance
+"""
+
 import numpy as np
+from metrics import compute_all_metrics
 
-def weird_division(x, y):
-    return 0 if y == 0 else x / y
 
-def modeleval(save_test_model, var, f):
+def modeleval(save_test_model, var=None, f=None):
+    """
+    Evaluate a saved model's predictions and write results.
+    
+    Args:
+        save_test_model: Name stem for the .npz results file.
+        var: Optional label for the evaluation split (e.g., 'test', 'val').
+        f: Optional file handle to write results to.
+    
+    Loads predictions from data/results/{save_test_model}.npz and computes
+    all metrics using the comprehensive metrics module.
+    """
     results = np.load(f'data/results/{save_test_model}.npz')
     inputs, labels, outputs = results['inputs'], results['labels'], results['outputs']
     del results
 
-    n_samples, n_classes, w, h = outputs.shape
+    # Get predictions from output logits
     predictions = outputs.argmax(axis=1)
 
+    # Compute all metrics using the new comprehensive module
+    m = compute_all_metrics(predictions, labels, n_classes=2)
+
+    # Count images where recall >= 0.3 (landslide detection rate)
+    n_samples = len(labels)
     r_count = 0
-    PA, mPA = 0, 0
-    m_IOU, background_iou, landslide_iou = 0, 0, 0
-    pre, rec, f1 = 0, 0, 0
     for label, pred in zip(labels, predictions):
-        PA += (pred == label).sum() / (w * h) #pixel accuracy
-        mPA += weird_division(((pred == 0) & (label == 0)).sum(), ((label == 0).sum())) + weird_division(((pred == 1) & (label == 1)).sum(), ((label == 1).sum()))
-
-        background_iou += weird_division(((pred == 0) & (label == 0)).sum(), ((pred == 0) | (label == 0)).sum())
-        landslide_iou += weird_division(((pred == 1) & (label == 1)).sum(), ((pred == 1) | (label == 1)).sum())
-
-        pre += weird_division(((pred == 1) & (label == 1)).sum(), (pred == 1).sum())
-        rec += weird_division(((pred == 1) & (label == 1)).sum(), (label == 1).sum())
-
-        if weird_division(((pred == 1) & (label == 1)).sum(), (label == 1).sum()) >= 0.3:
+        rec_i = ((pred == 1) & (label == 1)).sum()
+        total_pos = (label == 1).sum()
+        if total_pos > 0 and (rec_i / total_pos) >= 0.3:
             r_count += 1
+    detection_rate = r_count / n_samples if n_samples > 0 else 0.0
 
+    # Format results
+    header = f'**********{var}**********' if var else '**********results**********'
+    
+    result_lines = [
+        header,
+        f'PA: {m["pixel_accuracy"]:.4f}, mPA: {m["mean_pixel_accuracy"]:.4f}',
+        f'mIoU: {m["mean_iou"]:.4f}, background_iou: {m["per_class_iou"][0]:.4f}, '
+        f'landslide_iou: {m["per_class_iou"][1]:.4f}',
+        f'pre: {m["per_class_precision"][1]:.4f}, rec: {m["per_class_recall"][1]:.4f}, '
+        f'f1: {m["per_class_f1"][1]:.4f}',
+        f'kappa: {m["kappa"]:.4f}, mcc: {m["mcc"]:.4f}',
+        f'detection_rate (rec>=0.3): {detection_rate:.4f}',
+    ]
 
-    PA /= n_samples
-    mPA /= (n_samples * 2)
-    background_iou /= n_samples
-    landslide_iou /= n_samples
-    mIOU = (background_iou + landslide_iou) / 2
-    pre /= n_samples
-    rec /= n_samples
-    f1 = (2 * pre * rec) / (pre + rec)
+    # Print results
+    for line in result_lines:
+        print(line)
 
-    acc = r_count / n_samples
+    # Write to file if provided
+    if f is not None:
+        for line in result_lines:
+            f.write(line + '\n')
 
-    f.write('**********' + var + '**********' + '\n')
-    f.write(f'PA: {PA:.4f}, mPA: {mPA:.4f}'+'\n')
-    f.write(f'mIOU: {mIOU:.4f}, background_iou: {background_iou:.4f}, landslide_iou: {landslide_iou:.4f}'+'\n')
-    f.write(f'pre: {pre:.4f}, rec: {rec:.4f}, f1: {f1:.4f}'+'\n')
-    f.write(f'acc: {acc:.4f}'+'\n')
+    return m

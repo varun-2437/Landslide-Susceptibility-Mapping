@@ -5,6 +5,8 @@ import torch.utils.model_zoo as model_zoo
 import torch
 import torch.nn.functional as F
 
+from models.attention import CBAM, ChannelAttention
+
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.nn.parallel._functions import ReduceAddCoalesced, Broadcast
 
@@ -229,7 +231,7 @@ BatchNorm2d = SynchronizedBatchNorm2d
 
 class SeparableConv2d(nn.Module):
     def __init__(self, inplanes, planes, kernel_size=3, stride=1, padding=0, dilation=1, bias=False):
-        super(SeparableConv2d, self)._init_()
+        super(SeparableConv2d, self).__init__()
 
         self.conv1 = nn.Conv2d(inplanes, inplanes, kernel_size, stride, padding, dilation,
                                groups=inplanes, bias=bias)
@@ -500,14 +502,16 @@ class ASPP_module(nn.Module):
                                             stride=1, padding=padding, dilation=dilation, bias=False)
         self.bn = BatchNorm2d(planes)
         self.relu = nn.ReLU()
+        self.cbam = CBAM(planes, reduction=16)
 
         self._init_weight()
 
     def forward(self, x):
         x = self.atrous_convolution(x)
         x = self.bn(x)
-
-        return self.relu(x)
+        x = self.relu(x)
+        x = self.cbam(x)
+        return x
 
     def _init_weight(self):
         for m in self.modules():
@@ -558,6 +562,7 @@ class DeepLabv3_plus(nn.Module):
         # adopt [1x1, 48] for channel reduction.
         self.conv2 = nn.Conv2d(128, 48, 1, bias=False)
         self.bn2 = BatchNorm2d(48)
+        self.skip_attention = ChannelAttention(48, reduction=8)
 
         self.last_conv = nn.Sequential(nn.Conv2d(304, 256, kernel_size=3, stride=1, padding=1, bias=False),
                                        BatchNorm2d(256),
@@ -589,6 +594,7 @@ class DeepLabv3_plus(nn.Module):
         low_level_features = self.conv2(low_level_features)
         low_level_features = self.bn2(low_level_features)
         low_level_features = self.relu(low_level_features)
+        low_level_features = self.skip_attention(low_level_features)
 
 
         x = torch.cat((x, low_level_features), dim=1)

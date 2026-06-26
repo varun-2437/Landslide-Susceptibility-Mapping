@@ -1,183 +1,174 @@
+"""
+Main entry point for landslide susceptibility mapping.
+
+Supports training, testing (with optional TTA), evaluation, and visualization
+of semantic segmentation models for landslide detection.
+
+This version uses a YAML configuration file to define all hyper-parameters.
+"""
+
 import argparse
+import os
 import sys
 
 import numpy as np
 import torch
-from torch import nn
-from torch import optim
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+import yaml
+from torch import nn, optim
+from torch.optim.lr_scheduler import PolynomialLR
 
 from evaluate import modeleval
-from models.deeplab3plus import DeepLabv3_plus
-from models.deeplabv32 import DeepLabV3
-from models.gcn import GCN
-from models.padded_unet import UNet
-from models.pspnet import pspnet
-from models.fcn import fcn8s
+from losses import ComboLoss
+from models import get_model
+from models.deeplab3plus import get_1x_lr_params, get_10x_lr_params
 from plot import plot
-from utils import train_model, test_model, model_save, get_dataloaders
-
-class DiceLoss(nn.Module):
-    def __init__(self, smooth=1):
-        super(DiceLoss, self).__init__()
-        self.smooth = smooth
-
-    def forward(self, inputs, targets):
-        inputs = torch.softmax(inputs, dim=1)
-
-        inputs = inputs[:,1,:,:]  # landslide class
-        targets = (targets == 1).float()
-
-        inputs = inputs.contiguous().view(-1)
-        targets = targets.contiguous().view(-1)
-
-        intersection = (inputs * targets).sum()
-
-        dice = (2. * intersection + self.smooth) / (
-            inputs.sum() + targets.sum() + self.smooth
-        )
-
-        return 1 - dice
+from utils import train_model, test_model, test_model_tta, model_save, get_dataloaders
 
 
+def do_train(model_ft, model_name, cfg, data_loaders, on_device):
+    """Configure and run the training loop using config parameters."""
+    
+    # 1. Differential Learning Rates
+    # 1x for backbone, 10x for ASPP/Decoder
+    lr_backbone = float(cfg['training'].get('lr_backbone', 1e-4))
+    lr_head = float(cfg['training'].get('lr_head', 1e-3))
+    weight_decay = float(cfg['training'].get('weight_decay', 1e-4))
+    n_epochs = int(cfg['training'].get('max_epochs', 40))
+    
+    # Try to use differential LR if the model supports it, else fallback
+    try:
+        optimizer_ft = optim.AdamW([
+            {'params': get_1x_lr_params(model_ft), 'lr': lr_backbone},
+            {'params': get_10x_lr_params(model_ft), 'lr': lr_head},
+        ], weight_decay=weight_decay)
+        print("Using Differential Learning Rates (AdamW).")
+    except Exception as e:
+        print(f"Differential LR failed ({e}). Using standard AdamW.")
+        optimizer_ft = optim.AdamW(model_ft.parameters(), lr=lr_backbone, weight_decay=weight_decay)
 
-def get_model(_args):
-    if _args.model == 'unet':
-        return UNet(_args.channel_in, _args.channel_out)
-    elif _args.model == 'fcn':
-        return fcn8s(n_classes=_args.num_classes)
-    elif _args.model == 'pspnet':
-        return pspnet(version='landslide')
-    elif _args.model == 'deeplabv3':
-        return DeepLabV3(_args.num_classes)
-    elif _args.model == 'deeplabv3plus':
-        return DeepLabv3_plus(n_classes=_args.num_classes)
-    elif _args.model == 'gcn':
-        return GCN(_args.num_classes)
+    # 2. Polynomial LR Schedule
+    scheduler = PolynomialLR(optimizer_ft, total_iters=n_epochs, power=0.9)
 
-def do_train(_model_ft, _model_name, _learning_rate, _class_weights, _data_loaders, _n_epochs, _on_device):
-    params_to_update = []
-    for name, param in _model_ft.named_parameters():
-        if param.requires_grad:
-            params_to_update.append(param)
+    # 3. ComboLoss (CE + Tversky + Boundary)
+    cw = cfg['training'].get('class_weights', [1.0, 2.0])
+    class_weights = torch.tensor(cw, dtype=torch.float32)
+    
+    criterion = ComboLoss(
+        class_weights=class_weights,
+        alpha=cfg['loss'].get('alpha', 0.7),
+        beta=cfg['loss'].get('beta', 0.3),
+        ce_weight=cfg['loss'].get('ce_weight', 0.4),
+        tversky_weight=cfg['loss'].get('tversky_weight', 0.4),
+        boundary_weight=cfg['loss'].get('boundary_weight', 0.2),
+    )
 
-    # Observe that all parameters are being optimized
-    optimizer_ft = optim.Adam(params_to_update, lr=_learning_rate)
-    # optimizer_ft = optim.SGD(params_to_update, lr=learning_rate, momentum=momentum)
+    # 4. SWA configuration
+    use_swa = cfg['training'].get('use_swa', True)
+    swa_start_epoch_ratio = cfg['training'].get('swa_start_epoch_ratio', 0.6)
+    swa_lr = float(cfg['training'].get('swa_lr', 5e-5))
 
-    scheduler = ReduceLROnPlateau(optimizer_ft, mode='min', factor=.5, patience=5)    # scheduler = None
+    # 5. Train
+    model_ft, hist = train_model(
+        model_ft, data_loaders, criterion, optimizer_ft,
+        n_class=cfg['model']['n_classes'],
+        scheduler=scheduler,
+        num_epochs=n_epochs,
+        device=on_device,
+        use_cutmix=cfg['data'].get('use_cutmix', False),
+        use_swa=use_swa,
+        swa_start_epoch_ratio=swa_start_epoch_ratio,
+        swa_lr=swa_lr
+    )
 
-    criterion = nn.CrossEntropyLoss(_class_weights.to(_on_device))
-    # criterion = ECBCrossEntropyLoss(_class_weights.to(_on_device))
-    # criterion = JointLoss(_class_weights.to(_on_device))
-    # criterion = SoftDiceLoss(_class_weights.to(_on_device))
+    # 6. Save final/best model
+    model_save(
+        f'data/models/{model_name}.pth',
+        n_epochs,
+        hist[-1] if hist else 0.0,
+        model_ft.state_dict(),
+        optimizer_ft.state_dict(),
+    )
 
-    _model_ft, hist = train_model(_model_ft, _data_loaders, criterion, optimizer_ft, 3, scheduler=scheduler,
-                                  num_epochs=_n_epochs, device=_on_device)
+    return model_ft
 
-    model_save(f'data/models/{_model_name}.pth', _n_epochs, hist[-1], _model_ft.state_dict(), optimizer_ft.state_dict())
-    return _model_ft
+
+def load_config(config_path):
+    with open(config_path, 'r') as f:
+        return yaml.safe_load(f)
 
 
 if __name__ == '__main__':
-
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument('--mode', default='all', type=str,
-                        dest='mode', help='train, test, or plot')
-    parser.add_argument('--dataset', default='npz', type=str,
-                        dest='dataset', help='npz or others')
-    parser.add_argument('--model', default='unet', type=str,
-                        dest='model', help='Using which network')
-    parser.add_argument('--max_epochs', default=70, type=int,
-                        dest='max_epochs', help='Max training epochs')
-    parser.add_argument('--channel_in', default=3, type=int,
-                        dest='channel_in', help='Number of input channels')
-    parser.add_argument('--channel_out', default=2, type=int,
-                        dest='channel_out', help='Number of output channels')
-    parser.add_argument('--num_classes', default=2, type=int,
-                        dest='num_classes', help='Number of class')
-    parser.add_argument('--lr', default=1e-4, type=float,
-                        dest='learning_rate', help='Learning rate')
-
-    # LOC               29477725, 1352863, 568612 -> 0.04, 1., 2.38
-    # RANDOM            27124146, 2130826, 1615028 -> 0.08, 1., 1.32
-    # RANDOM-POSITIVE   9901762, 2132390, 313848 -> 0.21, 1., 6.79
-    parser.add_argument('--class_weights', default=None, type=float, nargs=2,
-                        dest='class_weights', help='Class weights')
-    parser.add_argument('--cuda', default=1, type=int,
-                        dest='cuda', help='GPU number, in [0, 1, 2, 3]')
-    parser.add_argument('--bs', default=2, type=int,
-                        dest='batch_size', help='Batch size')
-    parser.add_argument('--set_name', default='random', type=str,
-                        dest='set_name', help='Data set name')
-    parser.add_argument('--test', default='all_test', type=str,
-                        dest='test', help='test_data')
-
+    parser = argparse.ArgumentParser(description='Landslide Susceptibility Mapping')
+    parser.add_argument('--mode', default='train', type=str, choices=['train', 'test', 'plot', 'eval', 'all'])
+    parser.add_argument('--config', default='configs/train_config.yaml', type=str, help='Path to YAML config file')
+    parser.add_argument('--cuda', default=0, type=int, help='GPU device index')
+    
     args = parser.parse_args()
-    if args.mode is None or args.mode not in ['train', 'test', 'plot', 'eval', 'all']:
-        sys.exit(0)
+    
+    # Load config
+    cfg = load_config(args.config)
+    
+    # Setup
+    n_epochs = cfg['training']['max_epochs']
+    model_type = cfg['model']['name']
+    n_classes = cfg['model']['n_classes']
+    batch_size = cfg['data']['batch_size']
+    data_path = cfg['data']['path']
+    input_size = tuple(cfg['data'].get('input_size', [256, 256]))
 
-    n_epochs = args.max_epochs
-    learning_rate = args.learning_rate
-    momentum = .9
-    class_weights = torch.tensor(args.class_weights, dtype=torch.float32)
+    model_ft = get_model(model_type, n_classes=n_classes)
 
-    model_ft = get_model(args)
-    model_name = args.model + '_' + str(args.batch_size) + f'_{learning_rate}_' + '-'.join(
-        [str(round(float(i) + 0.001, 2)) for i in class_weights]) \
-                 + str(n_epochs)
-
-    '''
-    model_name = args.model + f'_{learning_rate}_' + '-'.join(
-        [str(round(float(i) + 0.001, 2)) for i in class_weights]) \
-                 + str(n_epochs)
-    '''
+    model_name = f"{model_type}_{batch_size}_{cfg['training']['lr_backbone']}_{n_epochs}"
 
     on_device = torch.device(f"cuda:{args.cuda}" if torch.cuda.is_available() else "cpu")
+    print(f'Using device: {on_device}')
     model_ft = model_ft.to(on_device)
-    data_loaders = get_dataloaders(batch_size=args.batch_size, test=args.test)
+
+    os.makedirs('data/models', exist_ok=True)
+    os.makedirs('data/results', exist_ok=True)
+    os.makedirs('data/evals', exist_ok=True)
 
     if args.mode == 'train':
-        do_train(model_ft, model_name, learning_rate, class_weights, data_loaders, n_epochs, on_device)
+        data_loaders = get_dataloaders(data_path=data_path, input_size=input_size, batch_size=batch_size)
+        do_train(model_ft, model_name, cfg, data_loaders, on_device)
+        print(f'\nModel saved to: data/models/{model_name}.pth')
         sys.exit(0)
-    elif args.mode == 'test':
-        checkpoint = torch.load(f'data/models/{model_name}.pth')
-        model_ft.load_state_dict(checkpoint['model_state_dict'])
 
-        inputs, labels, outputs = test_model(model_ft, data_loaders['test'], device=on_device)
+    elif args.mode == 'test':
+        checkpoint = torch.load(f'data/models/{model_name}.pth', map_location=on_device)
+        model_ft.load_state_dict(checkpoint['model_state_dict'])
+        data_loaders = get_dataloaders(data_path=data_path, input_size=input_size, batch_size=batch_size)
+
+        if cfg['testing'].get('use_tta', True):
+            print('Using Test-Time Augmentation...')
+            inputs, labels, outputs = test_model_tta(model_ft, data_loaders['test'], device=on_device)
+        else:
+            inputs, labels, outputs = test_model(model_ft, data_loaders['test'], device=on_device)
 
         np.savez(f'data/results/{model_name}.npz', inputs=inputs, labels=labels, outputs=outputs)
+        print(f'\nResults saved to: data/results/{model_name}.npz')
         sys.exit(0)
+
     elif args.mode == 'plot':
-        print(model_name)
         plot(model_name)
+
     elif args.mode == 'eval':
-        modeleval(model_name)
+        modeleval(model_name, var='test')
+
     elif args.mode == 'all':
-        #train model
-        model_ft = do_train(model_ft, model_name, learning_rate, class_weights, data_loaders, n_epochs, on_device)
+        data_loaders = get_dataloaders(data_path=data_path, input_size=input_size, batch_size=batch_size)
+        model_ft = do_train(model_ft, model_name, cfg, data_loaders, on_device)
 
-        # test model
-        checkpoint = torch.load(f'data/models/{model_name}.pth')
-        model_ft.load_state_dict(checkpoint['model_state_dict'])
-        test_List = {'all_test', 'jinsha_test', 'other_test', 'jinsha_train', 'other_train', 'jinsha_val',
-                     'other_val'}
-
-        f = open(f'data/evals/{model_name}.txt', 'x')
-        f.write(model_name + '\n')
-        for var in test_List:
-            save_test_model = model_name + '-' + var
-            data_loaders = get_dataloaders(batch_size=args.batch_size, test=var)
+        if cfg['testing'].get('use_tta', True):
+            inputs, labels, outputs = test_model_tta(model_ft, data_loaders['test'], device=on_device)
+        else:
             inputs, labels, outputs = test_model(model_ft, data_loaders['test'], device=on_device)
-            np.savez(f'data/results/{save_test_model}.npz', inputs=inputs, labels=labels, outputs=outputs)
 
-            # evaluate the model
-            modeleval(save_test_model, var, f)
-            # plot test results
-            plot(save_test_model)
-        f.close()
-        sys.exit(0)
-    else:
-        print("no chosen mode, exit")
+        np.savez(f'data/results/{model_name}.npz', inputs=inputs, labels=labels, outputs=outputs)
+
+        with open(f'data/evals/{model_name}.txt', 'w') as f:
+            f.write(model_name + '\n')
+            modeleval(model_name, var='test', f=f)
+
+        plot(model_name)
         sys.exit(0)

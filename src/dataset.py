@@ -1,145 +1,145 @@
+"""
+Dataset classes for landslide semantic segmentation.
+
+Provides training and test dataset loaders that handle:
+- Image and mask loading from file paths
+- Mask label conversion (255 -> 1 for binary segmentation)
+- Region-of-interest cropping around landslide areas
+- Integration with albumentations augmentation pipelines
+"""
+
 import os
-import numpy as np
 import random
+
+import cv2
+import numpy as np
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
-from torchvision.datasets import ImageFolder
-import cv2
-
-import numpy as np
-from PIL import Image
 
 
-class ImageFolderWithPaths(ImageFolder):
+class SegmentationDataset(Dataset):
+    """Training/validation dataset with augmentation support and smart cropping.
+    
+    Crops images around the landslide bounding box with random jitter to ensure
+    the model sees the landslide region in different spatial contexts.
+    
+    Args:
+        images: List of image file paths.
+        annotations: List of mask file paths (same order as images).
+        transform: Albumentations Compose transform pipeline (optional).
+        input_size: Target (height, width) for resize fallback when no bbox found.
+    """
 
-    def __getitem__(self, index):
-        original_tuple = super(ImageFolderWithPaths, self).__getitem__(index)
-        path = self.imgs[index][0]
-        tuple_with_path = ((path,) + original_tuple)
-        return tuple_with_path
-
-
-class SegmentationSet2(Dataset):
-    def __init__(self,
-                 images,
-                 annotations,
-                 transform=None):
+    def __init__(self, images, annotations, transform=None, input_size=(256, 256)):
         self.images = images
         self.annotations = annotations
         self.transform = transform
+        self.input_size = input_size
 
     def __getitem__(self, idx: int):
         x, y = self.images[idx], self.annotations[idx]
-        
-        # load image
+
+        # Load image as RGB
         x = np.array(Image.open(x).convert("RGB"))
 
-        # load mask
+        # Load mask
         y = np.array(Image.open(y))
 
-        # ensure mask is single channel
+        # Ensure mask is single channel
         if len(y.shape) == 3:
             y = y[:, :, 0]
 
-        # convert mask labels
+        # Convert mask labels: 255 -> 1 (binary: 0=background, 1=landslide)
         y[y == 255] = 1
 
-        img = Image.fromarray(y.astype('uint8')).convert('RGB')
-        bbox = img.getbbox()
-        height, width = y.shape[:2]
-        k1 = int(random.random() * bbox[0])
-        k2 = int(random.random() * bbox[1])
-        k3 = int(random.random() * (width - bbox[2]) + bbox[2])
-        k4 = int(random.random() * (height - bbox[3]) + bbox[3])
-        y = y[k2:k4, k1:k3]
-        x = x[k2:k4, k1:k3]
+        # Smart crop around landslide bounding box (with random jitter)
+        x, y = self._smart_crop(x, y)
 
+        # Apply augmentations
         if self.transform is not None:
             augmented = self.transform(image=x, mask=y)
             x, y = augmented['image'], augmented['mask']
 
-        # x = x.filter(ImageFilter.EDGE_ENHANCE_MORE)
+        # Convert to tensors
+        filename = os.path.split(self.images[idx])[-1]
+        x_tensor = torch.tensor(
+            np.array(x).astype(np.float32).transpose([2, 0, 1])
+        )
+        y_tensor = torch.tensor(y.astype(np.int64)).long()
 
-        return os.path.split(self.images[idx])[-1], \
-               torch.tensor(np.array(x).astype(np.float32).transpose([2, 0, 1])), \
-               torch.tensor(y.astype(np.int32)).long()
+        return filename, x_tensor, y_tensor
+
+    def _smart_crop(self, image, mask):
+        """Crop around landslide bbox with random jitter. Falls back to full image."""
+        img_pil = Image.fromarray(mask.astype('uint8')).convert('RGB')
+        bbox = img_pil.getbbox()
+
+        if bbox is None:
+            # No landslide pixels — return full image (will be resized by transform)
+            return image, mask
+
+        height, width = mask.shape[:2]
+        left, top, right, bottom = bbox
+
+        # Random jitter: expand crop region randomly within image bounds
+        k1 = int(random.random() * left)
+        k2 = int(random.random() * top)
+        k3 = int(random.random() * (width - right) + right)
+        k4 = int(random.random() * (height - bottom) + bottom)
+
+        # Ensure minimum crop size
+        if (k3 - k1) < 32 or (k4 - k2) < 32:
+            return image, mask
+
+        return image[k2:k4, k1:k3], mask[k2:k4, k1:k3]
 
     def __len__(self):
         return len(self.images)
 
-class TestSet2(Dataset):
-    def __init__(self,
-                 images,
-                 annotations,
-                 output_size=(420,420)):
+
+class TestDataset(Dataset):
+    """Test dataset with deterministic resizing (no augmentation, no cropping).
+    
+    Args:
+        images: List of image file paths.
+        annotations: List of mask file paths.
+        output_size: Target (height, width) for resizing.
+    """
+
+    def __init__(self, images, annotations, output_size=(256, 256)):
         self.images = images
         self.annotations = annotations
         self.output_size = output_size
 
     def __getitem__(self, idx: int):
-        oriidx=idx
-        idx=idx//5
         x, y = self.images[idx], self.annotations[idx]
 
-        # load image
+        # Load image as RGB
         x = np.array(Image.open(x).convert("RGB"))
 
-        # load mask
+        # Load mask
         y = np.array(Image.open(y))
 
-        # ensure mask is single channel
+        # Ensure mask is single channel
         if len(y.shape) == 3:
             y = y[:, :, 0]
 
-        # convert mask labels
+        # Convert mask labels
         y[y == 255] = 1
-        x = cv2.resize(x, (256, 256))
-        y = cv2.resize(y, (256, 256), interpolation=cv2.INTER_NEAREST)
 
-        img = Image.fromarray(y.astype('uint8')).convert('RGB')
-        bbox = img.getbbox()
-        height, width = y.shape[:2]
-        # bbox[left, up, right, down]
-        if oriidx%5==0:
-            regions = [[0,0,bbox[0],bbox[1]], [bbox[0],0,bbox[2],bbox[1]], [bbox[2],0,width,bbox[1]],
-                      [0,bbox[1],bbox[0],bbox[3]],[bbox[2],bbox[1],width,bbox[3]],
-                      [0,bbox[3],bbox[0],height], [bbox[0],bbox[3],bbox[2],height], [bbox[2],bbox[3],width,height],]
-            ks = []
-            for region in regions:
-                if region[2]-region[0]>self.output_size[1] and region[3]-region[1]>self.output_size[0]:
-                    ks.append(self.getbox(region))
-            if len(ks) == 0:
-                k = [0, 0, 512, 512]  # fallback (safe default)
-            else:
-                k = ks[int(random.random() * len(ks))]
-            print('ks')
-            print(ks)
-            print(regions)
-            print('end')
-        elif oriidx%5==1:
-            k = [bbox[0],bbox[1],min(width, bbox[0]+height-bbox[1]),min(height, bbox[1]+width-bbox[0])]
-        elif oriidx%5==2:
-            k = [max(0, bbox[2]-height+bbox[1]),bbox[1],bbox[2],min(height, bbox[1]+bbox[2])]
-        elif oriidx%5==3:
-            k = [bbox[0], max(0, bbox[3]-width+bbox[0]), min(width, bbox[0]+bbox[3]), bbox[3]]
-        elif oriidx%5==4:
-            k = [max(0, bbox[2]-bbox[3]),max(0,bbox[3]-bbox[2]),bbox[2],bbox[3]]
-        k = [int(t) for t in k]
-        y = y[k[1]:k[3], k[0]:k[2]]
-        x = x[k[1]:k[3], k[0]:k[2]]
-        y = cv2.resize(y,self.output_size)
-        x = cv2.resize(x,self.output_size)
+        # Resize to output size
+        x = cv2.resize(x, self.output_size)
+        y = cv2.resize(y, self.output_size, interpolation=cv2.INTER_NEAREST)
 
-        return os.path.split(self.images[idx])[-1], \
-               torch.tensor(np.array(x).astype(np.float32).transpose([2, 0, 1])), \
-               torch.tensor(y.astype(np.int32)).long()
+        # Convert to tensors
+        filename = os.path.split(self.images[idx])[-1]
+        x_tensor = torch.tensor(
+            np.array(x).astype(np.float32).transpose([2, 0, 1])
+        )
+        y_tensor = torch.tensor(y.astype(np.int64)).long()
+
+        return filename, x_tensor, y_tensor
 
     def __len__(self):
-        return len(self.images) * 5
-
-    def getbox(self, board):
-        height, width = self.output_size
-        x = random.random()*(board[2]-width-board[0])+board[0]
-        y = random.random()*(board[3]-height-board[1])+board[1]
-        return [x,y,x+min(board[2]-x,board[3]-y),y+min(board[2]-x,board[3]-y)]
+        return len(self.images)

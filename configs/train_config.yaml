@@ -1,0 +1,30 @@
+model:
+  name: "deeplabv3plus"
+  n_classes: 2
+
+data:
+  path: "./data/split_dataset"
+  input_size: [256, 256]
+  batch_size: 4
+  use_cutmix: true
+
+training:
+  max_epochs: 40
+  lr_backbone: 1.0e-4
+  lr_head: 1.0e-3
+  weight_decay: 1.0e-4
+  patience: 8 # for early stopping
+  class_weights: [1.0, 2.0]
+  use_swa: true
+  swa_start_epoch_ratio: 0.6
+  swa_lr: 5.0e-5
+
+loss:
+  alpha: 0.7
+  beta: 0.3
+  ce_weight: 0.4
+  tversky_weight: 0.4
+  boundary_weight: 0.2
+
+testing:
+  use_tta: true
